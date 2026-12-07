@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "songlock"
+version = "0.1.0"
+description = "Lock generated singer video to a finished song master, block by block, so lip-sync drift can never accumulate."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+keywords = ["lip-sync", "music-video", "ffmpeg", "asr", "ai-video"]
+
+[project.optional-dependencies]
+verify = ["faster-whisper>=1.0", "numpy>=1.24"]
+yaml = ["pyyaml>=6"]
+
+[project.scripts]
+songlock = "songlock.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["songlock*"]

@@ -1,0 +1,18 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
+
+# SongLock working directories and media products
+songlock-work/
+songlock-work-test/
+*.wav
+*.mp4
+*.mov
+*.webm
+*.mkv
+*.mp3
+!examples/*.json
