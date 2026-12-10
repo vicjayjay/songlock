@@ -80,6 +80,12 @@ class VerificationTests(unittest.TestCase):
                 self.assertEqual(report["max_abs_drift_s"], 0)
                 self.assertIn("onset offset", report["reason"])
 
+    def test_first_asr_match_pinned_to_zero_does_not_hide_offset(self):
+        rc, report = self.verify((0, 0.5, 0.5))
+        self.assertEqual((rc, report["verdict"]), (1, "FAIL"))
+        self.assertEqual(report["onset_offset_s"], 0.5)
+        self.assertIn("onset offset", report["reason"])
+
     def test_cli_offset_tolerance_and_drift_are_independent(self):
         rc, report = self.verify((0.2,) * 3)
         self.assertEqual((rc, report["verdict"]), (0, "PASS"))

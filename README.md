@@ -36,9 +36,9 @@ a time:
    while that singer is actually sounding).
 4. **Verify every clip, per block.** `songlock verify` transcribes the
    returned clip's audio and the master span with ASR word timestamps and
-   diffs them. The first matched word must be within the onset-offset limit,
-   and any later word that has slid beyond the relative drift limit fails the
-   block. **Regenerate** a failed block rather than stretching it.
+   diffs them. The median timing difference must be within the onset-offset
+   limit, and no matched word can drift too far from the first match's timing
+   difference. **Regenerate** a failed block rather than stretching it.
 5. **Assemble on the master timeline.** `songlock assemble` lays the verified
    clips at their timecodes (gaps and instrumental spans become picture-only
    placeholders or your own B-roll) and muxes the result with **the master as

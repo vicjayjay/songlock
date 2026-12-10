@@ -1,10 +1,10 @@
 """`songlock verify` — ASR word-timing diff of a returned clip vs its master span.
 
 Both the clip's audio and the master span are transcribed with word
-timestamps. The first matched word measures the clip's onset offset.
-Drift measures how much later deltas vary from that offset. Both are
-checked: a uniformly late clip can fail even with zero drift. Regenerate
-a failed block rather than time-stretching it.
+timestamps. The median matched-word delta estimates the clip's onset
+offset (ASR can pin the first word to time zero). Relative drift is still
+measured from the first match. A uniformly late clip can fail even with
+zero drift. Regenerate a failed block rather than time-stretching it.
 
 Exit status: 0 = PASS, 1 = FAIL (a measured verdict either way is written
 to verify/<block>.json).
@@ -16,6 +16,7 @@ import difflib
 import hashlib
 import json
 import math
+import statistics
 import tempfile
 from pathlib import Path
 
@@ -106,14 +107,14 @@ def cmd_verify(blockmap: dict, workdir: Path, block_name: str, clip: str,
     pairs = align_words(master_words, clip_words)
     coverage = len(pairs) / len(master_words) if master_words else 0.0
 
-    anchor = None
+    offset = None
     drifts = []
     if pairs:
         deltas = [
             clip_words[j]["start"] - master_words[i]["start"] for i, j in pairs
         ]
-        anchor = deltas[0]
-        drifts = [d - anchor for d in deltas]
+        offset = statistics.median(deltas)
+        drifts = [d - deltas[0] for d in deltas]
     max_abs = max((abs(d) for d in drifts), default=None)
     rms = math.sqrt(sum(d * d for d in drifts) / len(drifts)) if drifts else None
     end_drift = drifts[-1] if drifts else None
@@ -124,11 +125,11 @@ def cmd_verify(blockmap: dict, workdir: Path, block_name: str, clip: str,
             f"word coverage {coverage:.0%} < {min_coverage:.0%} "
             "(words missing, added or mis-sung)"
         )
-    if (anchor is not None and abs(anchor) > max_offset
-            and not math.isclose(abs(anchor), max_offset, abs_tol=1e-9, rel_tol=0)):
-        direction = "late" if anchor > 0 else "early"
+    if (offset is not None and abs(offset) > max_offset
+            and not math.isclose(abs(offset), max_offset, abs_tol=1e-9, rel_tol=0)):
+        direction = "late" if offset > 0 else "early"
         reasons.append(
-            f"onset offset {abs(anchor):.2f}s {direction} > {max_offset:.2f}s"
+            f"onset offset {abs(offset):.2f}s {direction} > {max_offset:.2f}s"
         )
     if max_abs is not None and max_abs > max_drift:
         reasons.append(
@@ -144,7 +145,7 @@ def cmd_verify(blockmap: dict, workdir: Path, block_name: str, clip: str,
                      None if max_abs is None else round(max_abs, 3),
                      None if rms is None else round(rms, 3),
                      None if end_drift is None else round(end_drift, 3),
-                     verdict, "; ".join(reasons), inputs, anchor, max_offset)
+                     verdict, "; ".join(reasons), inputs, offset, max_offset)
     result["words"] = [
         {
             "word": master_words[i]["word"],
@@ -159,8 +160,8 @@ def cmd_verify(blockmap: dict, workdir: Path, block_name: str, clip: str,
     print(f"verify {block_name} ({fmt_tc(block['in'])}-{fmt_tc(block['out'])}): {verdict}")
     print(f"  words: master {len(master_words)}, clip {len(clip_words)}, "
           f"matched {len(pairs)} (coverage {coverage:.0%})")
-    if anchor is not None:
-        print(f"  onset offset: {anchor:+.2f}s (limit ±{max_offset:.2f}s)")
+    if offset is not None:
+        print(f"  onset offset: {offset:+.2f}s (limit ±{max_offset:.2f}s)")
     if max_abs is not None:
         print(f"  drift: max {max_abs:.2f}s, rms {rms:.2f}s, end {end_drift:+.2f}s "
               f"(limit {max_drift:.2f}s)")
@@ -171,14 +172,14 @@ def cmd_verify(blockmap: dict, workdir: Path, block_name: str, clip: str,
 
 
 def _result(block, clip, model, n_master, n_clip, coverage, max_abs, rms,
-            end_drift, verdict, reason, inputs, anchor, max_offset):
+            end_drift, verdict, reason, inputs, offset, max_offset):
     return {
         "block": block["name"],
         "timecode": f"{fmt_tc(block['in'])}-{fmt_tc(block['out'])}",
         "clip": str(clip),
         "asr_model": model,
         "inputs": inputs,
-        "onset_offset_s": None if anchor is None else round(anchor, 3),
+        "onset_offset_s": None if offset is None else round(offset, 3),
         "max_offset_s": max_offset,
         "master_words": n_master,
         "clip_words": n_clip,
