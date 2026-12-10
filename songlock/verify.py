@@ -1,12 +1,10 @@
 """`songlock verify` — ASR word-timing diff of a returned clip vs its master span.
 
 Both the clip's audio and the master span are transcribed with word
-timestamps. Matched words give per-word timing deltas; the first matched
-word anchors the clip's offset (a clip may legitimately start a little
-early or late), and *drift* is how much the later deltas move away from
-that anchor. A clip whose singer stretches or compresses the line shows
-growing drift and FAILS — the fix is to regenerate the block, never to
-time-stretch the clip.
+timestamps. The first matched word measures the clip's onset offset.
+Drift measures how much later deltas vary from that offset. Both are
+checked: a uniformly late clip can fail even with zero drift. Regenerate
+a failed block rather than time-stretching it.
 
 Exit status: 0 = PASS, 1 = FAIL (a measured verdict either way is written
 to verify/<block>.json).
@@ -15,6 +13,7 @@ to verify/<block>.json).
 from __future__ import annotations
 
 import difflib
+import hashlib
 import json
 import math
 import tempfile
@@ -22,6 +21,27 @@ from pathlib import Path
 
 from . import asr, media
 from .blockmap import fmt_tc
+
+
+DEFAULT_MAX_OFFSET = 0.20
+
+
+def file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def verification_inputs(block: dict, clip: Path, master_sha256: str) -> dict:
+    """Bind a verdict to bytes and exact span, independent of filenames."""
+    return {
+        "clip_sha256": file_sha256(clip),
+        "master_sha256": master_sha256,
+        "block_in_s": block["in"],
+        "block_out_s": block["out"],
+    }
 
 
 def align_words(master_words: list[dict], clip_words: list[dict]):
@@ -39,7 +59,10 @@ def align_words(master_words: list[dict], clip_words: list[dict]):
 
 def cmd_verify(blockmap: dict, workdir: Path, block_name: str, clip: str,
                master_override: str | None, model: str,
-               max_drift: float, min_coverage: float) -> int:
+               max_drift: float, min_coverage: float,
+               max_offset: float = DEFAULT_MAX_OFFSET) -> int:
+    if not math.isfinite(max_offset) or max_offset < 0:
+        raise SystemExit("--max-offset must be a finite, non-negative number")
     block = next((b for b in blockmap["blocks"] if b["name"] == block_name), None)
     if block is None:
         raise SystemExit(f"no block named {block_name!r} in the block map")
@@ -49,27 +72,33 @@ def cmd_verify(blockmap: dict, workdir: Path, block_name: str, clip: str,
     master = master_override or blockmap.get("master")
     if not master:
         raise SystemExit("no master audio: set 'master' in the block map or pass --master")
+    master_path = Path(master)
+    if not master_path.is_file():
+        raise SystemExit(f"master not found: {master_path}")
     clip_path = Path(clip)
     if not clip_path.exists():
         raise SystemExit(f"clip not found: {clip_path}")
     if not media.probe_has_audio(clip_path):
         raise SystemExit(f"clip has no audio track to verify against: {clip_path}")
 
+    inputs = verification_inputs(block, clip_path, file_sha256(master_path))
     language = blockmap.get("language")
     verify_dir = workdir / "verify"
     verify_dir.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory(dir=workdir) as td:
         span = Path(td) / f"{block_name}.span.wav"
-        media.cut_span(master, block["in"], block["out"], span)
+        media.cut_span(master_path, block["in"], block["out"], span)
         master_words = asr.transcribe_words(span, workdir, model, language)
         clip_words = asr.transcribe_words(clip_path, workdir, model, language)
 
+    if inputs != verification_inputs(block, clip_path, file_sha256(master_path)):
+        raise SystemExit("clip or master changed during verification — run verify again")
     if not master_words:
         raise SystemExit("ASR found no words in the master span — check the block times")
     if not clip_words:
-        result = _result(block, clip, model, 0, 0, None, None, None, 0.0,
-                         "FAIL", "ASR found no words in the clip")
+        result = _result(block, clip, model, len(master_words), 0, 0.0, None, None, None,
+                         "FAIL", "ASR found no words in the clip", inputs, None, max_offset)
         _write(verify_dir, block_name, result)
         print(f"verify {block_name}: FAIL — ASR found no words in the clip")
         return 1
@@ -77,6 +106,7 @@ def cmd_verify(blockmap: dict, workdir: Path, block_name: str, clip: str,
     pairs = align_words(master_words, clip_words)
     coverage = len(pairs) / len(master_words) if master_words else 0.0
 
+    anchor = None
     drifts = []
     if pairs:
         deltas = [
@@ -94,6 +124,12 @@ def cmd_verify(blockmap: dict, workdir: Path, block_name: str, clip: str,
             f"word coverage {coverage:.0%} < {min_coverage:.0%} "
             "(words missing, added or mis-sung)"
         )
+    if (anchor is not None and abs(anchor) > max_offset
+            and not math.isclose(abs(anchor), max_offset, abs_tol=1e-9, rel_tol=0)):
+        direction = "late" if anchor > 0 else "early"
+        reasons.append(
+            f"onset offset {abs(anchor):.2f}s {direction} > {max_offset:.2f}s"
+        )
     if max_abs is not None and max_abs > max_drift:
         reasons.append(
             f"max drift {max_abs:.2f}s > {max_drift:.2f}s "
@@ -108,7 +144,7 @@ def cmd_verify(blockmap: dict, workdir: Path, block_name: str, clip: str,
                      None if max_abs is None else round(max_abs, 3),
                      None if rms is None else round(rms, 3),
                      None if end_drift is None else round(end_drift, 3),
-                     verdict, "; ".join(reasons))
+                     verdict, "; ".join(reasons), inputs, anchor, max_offset)
     result["words"] = [
         {
             "word": master_words[i]["word"],
@@ -123,6 +159,8 @@ def cmd_verify(blockmap: dict, workdir: Path, block_name: str, clip: str,
     print(f"verify {block_name} ({fmt_tc(block['in'])}-{fmt_tc(block['out'])}): {verdict}")
     print(f"  words: master {len(master_words)}, clip {len(clip_words)}, "
           f"matched {len(pairs)} (coverage {coverage:.0%})")
+    if anchor is not None:
+        print(f"  onset offset: {anchor:+.2f}s (limit ±{max_offset:.2f}s)")
     if max_abs is not None:
         print(f"  drift: max {max_abs:.2f}s, rms {rms:.2f}s, end {end_drift:+.2f}s "
               f"(limit {max_drift:.2f}s)")
@@ -133,12 +171,15 @@ def cmd_verify(blockmap: dict, workdir: Path, block_name: str, clip: str,
 
 
 def _result(block, clip, model, n_master, n_clip, coverage, max_abs, rms,
-            end_drift, verdict, reason):
+            end_drift, verdict, reason, inputs, anchor, max_offset):
     return {
         "block": block["name"],
         "timecode": f"{fmt_tc(block['in'])}-{fmt_tc(block['out'])}",
         "clip": str(clip),
         "asr_model": model,
+        "inputs": inputs,
+        "onset_offset_s": None if anchor is None else round(anchor, 3),
+        "max_offset_s": max_offset,
         "master_words": n_master,
         "clip_words": n_clip,
         "coverage": coverage,
