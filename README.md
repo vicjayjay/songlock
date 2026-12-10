@@ -36,9 +36,9 @@ a time:
    while that singer is actually sounding).
 4. **Verify every clip, per block.** `songlock verify` transcribes the
    returned clip's audio and the master span with ASR word timestamps and
-   diffs them. The first matched word anchors the clip's offset; any later
-   word that has slid beyond the drift limit fails the block. A failed block
-   is **regenerated — never stretched**.
+   diffs them. The median timing difference must be within the onset-offset
+   limit, and no matched word can drift too far from the first match's timing
+   difference. **Regenerate** a failed block rather than stretching it.
 5. **Assemble on the master timeline.** `songlock assemble` lays the verified
    clips at their timecodes (gaps and instrumental spans become picture-only
    placeholders or your own B-roll) and muxes the result with **the master as
@@ -63,8 +63,8 @@ songlock brief    --map song.json
 # 4. Verify each returned clip against its master span:
 songlock verify   --map song.json --block verse-1 --clip songlock-work/clips/verse-1.mp4
 
-# 5. Assemble the synced film and its sync report:
-songlock assemble --map song.json
+# 5. Assemble only if every sung block has a current PASS:
+songlock assemble --map song.json --require-verified
 # -> songlock-work/film.mp4, songlock-work/sync-report.md / .json
 ```
 
@@ -103,8 +103,20 @@ A complete generic 3-minute example is in
 |---|---|
 | `split` | Cuts every block's reference span from the master (`spans/<block>.wav` + manifest). |
 | `brief` | Writes one generation brief per sung block: span file, timecode, quoted line, prompt template (`briefs/<block>.md` + index). |
-| `verify` | ASR word-timing diff of a returned clip vs its master span. Reports word coverage, max/RMS/end drift; PASS/FAIL (defaults: max drift ≤ 0.35 s, coverage ≥ 80%). Exit 0 = PASS, 1 = FAIL. Verdict JSON in `verify/<block>.json`. |
-| `assemble` | Builds the film on the master timeline with the concat filter, master as the only audio track, and writes a sync report merging the verify verdicts. Short clips are end-frame padded and flagged as watch items. |
+| `verify` | ASR word-timing diff of a returned clip vs its master span. Reports word coverage, signed onset offset, and max/RMS/end drift. Defaults: absolute onset offset ≤ 0.20 s (`--max-offset`), max drift ≤ 0.35 s, coverage ≥ 80%. Exit 0 = PASS, 1 = FAIL. Verdict JSON in `verify/<block>.json`. |
+| `assemble` | Builds the film on the master timeline with the concat filter, master as the only audio track, and reports verification for each selected clip. Short clips are end-frame padded and flagged as watch items. |
+
+Assembly checks the clip and master content hashes and exact block bounds
+before crediting a PASS. If inputs changed or a report predates this check,
+re-run `verify` for the selected clip. Without `--require-verified`, assembly
+can still render previews; unverified sung blocks are flagged in the report
+and a missing clip becomes a placeholder.
+
+Run focused regressions without downloading an ASR model:
+
+```bash
+python -m unittest discover -s tests -v
+```
 
 `verify` runs **offline**: faster-whisper reads models from the local cache
 only (`HF_HUB_OFFLINE=1`). Download your chosen model once, beforehand
@@ -115,9 +127,8 @@ only (`HF_HUB_OFFLINE=1`). Download your chosen model once, beforehand
 - **SongLock does not generate anything.** It prepares spans and briefs for
   your video model, verifies what comes back, and assembles. Generation
   quality — faces, hands, acting — is your model's business.
-- **Verify checks timing and words, not lip shapes.** It proves the clip's
-  *audio* tracks the master span word-for-word within tolerance; a final
-  human lip-sync watch of the assembled film is still the last gate.
+- **Verify checks timing and words, not lip shapes.** It compares the clip's
+  *audio* against the master span. Watch the assembled film to check lip-sync.
 - **ASR is the referee, and ASR has ears of its own.** Sung, dense or
   heavily effected vocals transcribe imperfectly; a low word-coverage score
   can mean a bad clip *or* a hard-to-transcribe one. The per-word table in

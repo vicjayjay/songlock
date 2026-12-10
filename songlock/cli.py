@@ -14,6 +14,7 @@ from pathlib import Path
 
 from . import __version__, media
 from .blockmap import load_blockmap
+from .verify import DEFAULT_MAX_OFFSET
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -47,6 +48,8 @@ def main(argv: list[str] | None = None) -> int:
                                "must exist in the local cache)")
     p_verify.add_argument("--max-drift", type=float, default=0.35,
                           help="max allowed word-timing drift, seconds (default: 0.35)")
+    p_verify.add_argument("--max-offset", type=float, default=DEFAULT_MAX_OFFSET,
+                          help="max absolute onset offset in seconds (default: %(default).2f)")
     p_verify.add_argument("--min-coverage", type=float, default=0.8,
                           help="min matched-word fraction (default: 0.8)")
 
@@ -56,6 +59,8 @@ def main(argv: list[str] | None = None) -> int:
                        help="clips directory (default: <workdir>/clips)")
     p_asm.add_argument("--out", default=None,
                        help="output film (default: <workdir>/film.mp4)")
+    p_asm.add_argument("--require-verified", action="store_true",
+                       help="refuse to render unless every sung block has a current PASS")
     p_asm.add_argument("--width", type=int, default=1080)
     p_asm.add_argument("--height", type=int, default=1920)
     p_asm.add_argument("--fps", type=int, default=30)
@@ -75,13 +80,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "verify":
         from .verify import cmd_verify
         return cmd_verify(blockmap, workdir, args.block, args.clip, args.master,
-                          args.model, args.max_drift, args.min_coverage)
+                          args.model, args.max_drift, args.min_coverage, args.max_offset)
     if args.command == "assemble":
         from .assemble import cmd_assemble
         clips = Path(args.clips) if args.clips else workdir / "clips"
         out = Path(args.out) if args.out else workdir / "film.mp4"
         return cmd_assemble(blockmap, workdir, args.master, clips, out,
-                            args.width, args.height, args.fps)
+                            args.width, args.height, args.fps, args.require_verified)
     return 2
 
 

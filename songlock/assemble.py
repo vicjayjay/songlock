@@ -6,8 +6,8 @@ its block length and placed at its timecode; gaps and instrumental spans
 without a clip become a plain placeholder picture. The clips are joined
 with ffmpeg's concat *filter* (never the concat demuxer), and the result
 is muxed with the master as the ONLY audio track — clip audio is dropped,
-so nothing can drift against anything: the picture was verified against
-the master span by span, and the soundtrack is the master itself.
+and the soundtrack stays on the master clock. The report credits only
+verdicts for the exact selected clip and master span.
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ from pathlib import Path
 
 from . import media
 from .blockmap import fmt_tc
+from .verify import file_sha256, verification_inputs
 
 CLIP_EXTS = (".mp4", ".mov", ".webm", ".mkv")
 PLACEHOLDER_COLOR = "0x1a1d24"
@@ -30,9 +31,33 @@ def _find_clip(clips_dir: Path, name: str) -> Path | None:
     return None
 
 
+def _clip_verdict(seg: dict, workdir: Path, master_sha256: str) -> dict:
+    if seg["clip"] is None:
+        return {"verify": "MISSING_CLIP"}
+    vfile = workdir / "verify" / f"{seg['name']}.json"
+    try:
+        result = json.loads(vfile.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {"verify": "NOT_RUN"}
+    except (ValueError, OSError):
+        return {"verify": "INVALID_REPORT"}
+    if not isinstance(result, dict) or result.get("verdict") not in ("PASS", "FAIL"):
+        return {"verify": "INVALID_REPORT"}
+    if (result.get("block") != seg["name"] or result.get("inputs") !=
+            verification_inputs(seg, seg["clip"], master_sha256)):
+        return {"verify": "STALE"}
+    return {
+        "verify": result["verdict"],
+        "max_abs_drift_s": result.get("max_abs_drift_s"),
+        "coverage": result.get("coverage"),
+        "onset_offset_s": result.get("onset_offset_s"),
+    }
+
+
 def cmd_assemble(blockmap: dict, workdir: Path, master_override: str | None,
                  clips_dir: Path, out_path: Path,
-                 width: int, height: int, fps: int) -> int:
+                 width: int, height: int, fps: int,
+                 require_verified: bool = False) -> int:
     master = master_override or blockmap.get("master")
     if not master:
         raise SystemExit("no master audio: set 'master' in the block map or pass --master")
@@ -56,10 +81,25 @@ def cmd_assemble(blockmap: dict, workdir: Path, master_override: str | None,
         segments.append({"name": "tail", "kind": "gap",
                          "in": cursor, "out": master_dur, "clip": None})
 
+    # Check the selected inputs before asking FFmpeg to render.
+    sung = [seg for seg in segments if seg["kind"] == "sung"]
+    master_sha256 = file_sha256(master) if sung else ""
+    verdicts = {
+        seg["name"]: _clip_verdict(seg, workdir, master_sha256) for seg in sung
+    }
+    unverified = [
+        f"{name}: {entry['verify']}" for name, entry in verdicts.items()
+        if entry["verify"] != "PASS"
+    ]
+    if unverified and require_verified:
+        raise SystemExit("assemble: sung blocks require a current PASS: "
+                         + ", ".join(unverified))
+
     inputs: list[str] = []
     filters: list[str] = []
     labels: list[str] = []
-    notes: list[str] = []
+    notes = [f"{issue} — verify the selected clip before final export"
+             for issue in unverified]
     for idx, seg in enumerate(segments):
         # Every segment contributes exactly one input, so input idx == segment idx.
         dur = seg["out"] - seg["in"]
@@ -99,7 +139,7 @@ def cmd_assemble(blockmap: dict, workdir: Path, master_override: str | None,
     film_dur = media.probe_duration(out_path)
     loud = media.measure_loudness(out_path)
 
-    # Sync report: merge verify verdicts where they exist.
+    # Sync report: use verdicts checked against the selected source files.
     report_segments = []
     for seg in segments:
         entry = {
@@ -108,14 +148,8 @@ def cmd_assemble(blockmap: dict, workdir: Path, master_override: str | None,
             "timecode": f"{fmt_tc(seg['in'])}-{fmt_tc(seg['out'])}",
             "source": str(seg["clip"]) if seg["clip"] else "placeholder",
         }
-        vfile = workdir / "verify" / f"{seg['name']}.json"
-        if seg["kind"] == "sung" and vfile.exists():
-            v = json.loads(vfile.read_text(encoding="utf-8"))
-            entry["verify"] = v.get("verdict")
-            entry["max_abs_drift_s"] = v.get("max_abs_drift_s")
-            entry["coverage"] = v.get("coverage")
-        elif seg["kind"] == "sung":
-            entry["verify"] = "NOT_RUN"
+        if seg["kind"] == "sung":
+            entry.update(verdicts[seg["name"]])
         report_segments.append(entry)
 
     report = {
